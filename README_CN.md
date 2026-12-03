@@ -218,7 +218,7 @@ netsh advfirewall firewall add rule name="CE MCP" dir=in action=allow protocol=T
 
 ---
 
-## HTTP 模式（v3.2.0-http 新增）
+## HTTP 模式（v3.4.0-http 新增）
 
 同一个端口（默认 `17171`）**同时**提供两种协议，老客户端不用改：
 

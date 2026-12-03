@@ -1017,7 +1017,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hModule;
         dbg_init();
-        dbg_log("[MCP-DLL] ce_mcp_tcp.dll loaded (v3.2.0-http)");
+        dbg_log("[MCP-DLL] ce_mcp_tcp.dll loaded (v3.4.0-http)");
     }
     if (reason == DLL_PROCESS_DETACH) {
         dbg_log("[MCP-DLL] DLL unloading...");

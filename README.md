@@ -218,7 +218,7 @@ Ask the AI: *"Ping Cheat Engine"*
 
 ---
 
-## HTTP Mode (new in v3.2.0-http)
+## HTTP Mode (new in v3.4.0-http)
 
 The same port (default `17171`) now serves **both** protocols, so existing clients keep working:
 
