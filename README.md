@@ -2,7 +2,7 @@
 
 # Cheat Engine MCP Bridge — TCP Enhanced Edition
 
-[![Version](https://img.shields.io/badge/version-15.0.0-blue.svg)](#) [![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)](https://python.org) [![Transport](https://img.shields.io/badge/transport-Native%20TCP%20DLL-orange.svg)](#) [![Tools](https://img.shields.io/badge/tools-161%20tested-brightgreen.svg)](#tool-testing-results)
+[![Version](https://img.shields.io/badge/version-16.0.0-blue.svg)](#) [![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)](https://python.org) [![Transport](https://img.shields.io/badge/transport-Native%20TCP%20%2B%20HTTP-orange.svg)](#) [![Tools](https://img.shields.io/badge/tools-173%20tested-brightgreen.svg)](#tool-testing-results)
 
 > A fork of [miscusi-peek/cheatengine-mcp-bridge](https://github.com/miscusi-peek/cheatengine-mcp-bridge) that replaces Windows Named Pipe with a native C TCP bridge, enabling **remote CE control**, **zero pywin32 dependency**, and **multi-instance support**.
 
@@ -32,7 +32,7 @@ ce_mcp_bridge.lua → Target Process         ce_mcp_bridge.lua → Target Proces
 
 | | Original (v12.0.0) | This Fork (v15.0.0) |
 |---|---|---|
-| **Transport** | Named Pipe | Native TCP (C DLL) |
+| **Transport** | Named Pipe | Native TCP + HTTP (C DLL) |
 | **Remote CE** | Requires `ce_tcp_relay.py` relay script | Built-in via `CE_HOST` env var |
 | **Python deps** | `mcp` + `pywin32` | `mcp` only |
 | **Multi-instance** | Not supported | Port auto-increment (17171–17181) |
@@ -218,6 +218,69 @@ Ask the AI: *"Ping Cheat Engine"*
 
 ---
 
+## HTTP Mode (new in v3.2.0-http)
+
+The same port (default `17171`) now serves **both** protocols, so existing clients keep working:
+
+| Client | Protocol | Purpose |
+|---|---|---|
+| Native TCP frame | 4-byte length + JSON | Original behaviour, used by default by the MCP server |
+| HTTP/1.1 | `POST /` + JSON body | New: can be forwarded directly by cloudflared / reverse proxies |
+
+Endpoints:
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/health` | Liveness probe: `{"ok":true,"service":"ce_mcp_tcp","port":17171,"connected":0}` |
+| `POST` | `/` | Body is the command JSON (`{"jsonrpc":"2.0","method":"...","params":{...},"id":1}`) |
+| `OPTIONS` | `*` | CORS preflight, returns `204` |
+
+Self-test on the CE machine:
+
+```cmd
+curl.exe -sS http://127.0.0.1:17171/health
+```
+
+### Two deployment shapes
+
+**A. CE machine runs only the DLL + tunnel (recommended, no Python on the CE box)**
+
+```cmd
+:: CE machine
+cloudflared-windows-amd64.exe tunnel --url http://127.0.0.1:17171 --http-host-header 127.0.0.1:17171
+
+:: any machine with Python
+set CE_TRANSPORT=http
+set CE_URL=https://xxx.trycloudflare.com
+python mcp_cheatengine.py --transport streamable-http --port 18080
+```
+
+**B. CE machine runs Python + MCP HTTP**
+
+```cmd
+python mcp_cheatengine.py --transport streamable-http --port 18080
+cloudflared-windows-amd64.exe tunnel --url http://127.0.0.1:18080 --http-host-header 127.0.0.1:18080
+```
+
+`--transport` accepts `stdio` (default, backwards compatible) / `streamable-http` (endpoint `/mcp`) / `sse` (endpoint `/sse`). `MCP_TRANSPORT`, `MCP_HOST` and `MCP_PORT` are also honoured.
+
+### Measured results
+
+```
+GET  /health       -> 200 {"ok":true,"service":"ce_mcp_tcp","port":17171,"connected":0}
+OPTIONS /          -> 204
+POST / (empty)     -> 400 {"error":"empty body"}
+TCP client pending -> HTTP /health still returns 200 (the two transports do not block each other)
+MCP initialize     -> serverInfo: cheatengine; tools: 173
+```
+
+### Notes
+
+- Requires `mcp<2`: mcp 2.x renamed `FastMCP` to `MCPServer`, this repo still uses the 1.x API.
+- HTTP mode has **no authentication** — a tunnel URL is equivalent to exposing CE's read/write power. Close it when done.
+
+---
+
 ## Environment Variables
 
 | Variable | Default | Description |
@@ -226,12 +289,15 @@ Ask the AI: *"Ping Cheat Engine"*
 | `CE_PORT` | `17171` | TCP port (auto-increments if busy) |
 | `CE_PORT_RANGE` | `10` | Ports to scan from base |
 | `CE_MCP_TIMEOUT` | `90` | Per-tool timeout (seconds) |
-| `CE_TRANSPORT` | `tcp` | `tcp` or `pipe` (legacy) |
+| `CE_TRANSPORT` | `tcp` | `tcp` / `http` (new) / `pipe` (legacy) |
+| `CE_URL` | `http://CE_HOST:CE_PORT` | Target when `CE_TRANSPORT=http`; may be a tunnel URL |
+| `MCP_TRANSPORT` | `stdio` | `stdio` / `streamable-http` / `sse` |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `18080` | Listen address for HTTP mode |
 | `CE_MCP_ALLOW_SHELL` | *(unset)* | `1` to enable `run_command`/`shell_execute` |
 
 ---
 
-## Available Tools (~161)
+## Available Tools (~173)
 
 | Category | Examples |
 |----------|----------|
@@ -254,7 +320,7 @@ Full reference: [`AI_Context/MCP_Bridge_Command_Reference.md`](AI_Context/MCP_Br
 
 ## Tool Testing Results
 
-Full testing on all 161 tools (target: Notepad.exe on Windows 10):
+Full testing on all 173 tools (target: Notepad.exe on Windows 10):
 
 | Result | Count |
 |--------|-------|

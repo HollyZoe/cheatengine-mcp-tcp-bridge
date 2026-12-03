@@ -14,9 +14,12 @@ if sys.platform == "win32":
     from io import TextIOWrapper
     from contextlib import asynccontextmanager
     
-    # Set binary mode on underlying file handles
-    msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
-    msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    # Set binary mode on underlying file handles（HTTP 模式下 stdin 可能不可用，失败不影响）
+    try:
+        msvcrt.setmode(sys.stdin.fileno(), os.O_BINARY)
+        msvcrt.setmode(sys.stdout.fileno(), os.O_BINARY)
+    except Exception:
+        pass
     
     # Monkey-patch the MCP SDK's stdio_server to use newline='\n'
     import mcp.server.stdio as mcp_stdio
@@ -93,6 +96,8 @@ import math
 import threading
 import traceback
 import socket as _socket
+import urllib.request
+import urllib.error
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -139,11 +144,18 @@ def format_result(result):
 MCP_SERVER_NAME = "cheatengine"
 MAX_RESPONSE_SIZE_BYTES = 32 * 1024 * 1024
 
-# Transport: "tcp" (default, works local+remote) or "pipe" (legacy, local-only)
+# Transport: "tcp" (default, works local+remote) / "http" (new, through cloudflared) / "pipe" (legacy)
 CE_TRANSPORT = os.environ.get("CE_TRANSPORT", "tcp").lower()
 CE_HOST = os.environ.get("CE_HOST", "127.0.0.1")
 CE_PORT = int(os.environ.get("CE_PORT", "17171"))
+# CE_TRANSPORT=http 时用这个地址；默认按 CE_HOST/CE_PORT 拼
+CE_URL = os.environ.get("CE_URL", f"http://{CE_HOST}:{CE_PORT}")
 PIPE_NAME = r"\\.\pipe\CE_MCP_Bridge_v99"
+
+# MCP 自身的传输方式：stdio（默认）| streamable-http（端点 /mcp）| sse（端点 /sse）
+MCP_TRANSPORT = os.environ.get("MCP_TRANSPORT", "stdio").strip().lower()
+MCP_HOST = os.environ.get("MCP_HOST", "127.0.0.1")
+MCP_PORT = int(os.environ.get("MCP_PORT", "18080"))
 
 
 def _parse_timeout_seconds(raw_value):
@@ -485,10 +497,74 @@ class PipeBridgeClient:
 
 
 # ============================================================================
+# HTTP transport (新增)：DLL 现在同一个端口也讲 HTTP，
+# 所以可以直接走 cloudflared / 反向代理，不需要在 CE 那台机器上起任何东西。
+#   CE_TRANSPORT=http
+#   CE_URL=https://xxx.trycloudflare.com        （或 http://127.0.0.1:17171）
+# ============================================================================
+
+class HTTPBridgeClient:
+    """把同样的 JSON-RPC 请求用 HTTP POST 发给 DLL 的 HTTP 分支。"""
+
+    def __init__(self, base_url=None, timeout_seconds=None):
+        self.base_url = (base_url or CE_URL).rstrip('/')
+        self.timeout_seconds = timeout_seconds if timeout_seconds is not None else CE_MCP_TIMEOUT_SECONDS
+        self._lock = threading.Lock()
+
+    def connect(self):
+        # HTTP 是无状态的：连一次 /health 确认对端活着
+        try:
+            req = urllib.request.Request(self.base_url + "/health", method="GET")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception as exc:  # noqa: BLE001
+            debug_log(f"HTTP health check failed: {exc}")
+        return False
+
+    def send_command(self, method, params=None):
+        request = {
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params or {},
+            "id": int(time.time() * 1000),
+        }
+        body = json.dumps(request).encode("utf-8")
+
+        last_error = None
+        for attempt in range(3):
+            try:
+                req = urllib.request.Request(
+                    self.base_url + "/", data=body, method="POST",
+                    headers={"Content-Type": "application/json"})
+                with self._lock:
+                    with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+                        raw = resp.read().decode("utf-8", "replace")
+                doc = json.loads(raw)
+                if 'error' in doc:
+                    return {"success": False, "error": str(doc['error'])}
+                return doc.get('result', doc)
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.3)
+                    continue
+
+        raise ConnectionError(
+            f"Cannot reach CE bridge over HTTP at {self.base_url}: {last_error}")
+
+    def close(self):
+        return
+
+
+# ============================================================================
 # CLIENT FACTORY
 # ============================================================================
 
 def _create_client():
+    if CE_TRANSPORT == "http":
+        debug_log(f"Transport: HTTP ({CE_URL})")
+        return HTTPBridgeClient()
     if CE_TRANSPORT == "pipe":
         debug_log(f"Transport: Named Pipe ({PIPE_NAME})")
         return PipeBridgeClient()
@@ -503,6 +579,14 @@ ce_client = _create_client()
 # ============================================================================
 
 mcp = FastMCP(MCP_SERVER_NAME)
+
+# HTTP/SSE 模式：把监听地址写进 settings（不同 mcp 版本构造参数不同，走 settings 最稳）
+if MCP_TRANSPORT not in ("stdio", ""):
+    try:
+        mcp.settings.host = MCP_HOST
+        mcp.settings.port = MCP_PORT
+    except Exception as _exc:  # noqa: BLE001
+        debug_log(f"WARN: cannot apply MCP host/port settings: {_exc}")
 
 # --- PROCESS & MODULES ---
 
@@ -2345,8 +2429,36 @@ def get_opened_process_handle() -> str:
 
 if __name__ == "__main__":
     try:
-        debug_log("Starting FastMCP server (v12/v99 compatible)...")
-        mcp.run()
+        import argparse
+
+        parser = argparse.ArgumentParser(description="Cheat Engine MCP Bridge")
+        parser.add_argument("--transport", default=MCP_TRANSPORT,
+                            choices=["stdio", "streamable-http", "streamablehttp", "http", "sse"])
+        parser.add_argument("--host", default=MCP_HOST)
+        parser.add_argument("--port", type=int, default=MCP_PORT)
+        args, _unknown = parser.parse_known_args()
+
+        transport = args.transport.strip().lower()
+        if transport in ("streamablehttp", "http"):
+            transport = "streamable-http"
+
+        debug_log(f"Starting FastMCP server (transport={transport})...")
+
+        if transport == "stdio":
+            mcp.run()
+        else:
+            try:
+                mcp.settings.host = args.host
+                mcp.settings.port = args.port
+            except Exception as _exc:  # noqa: BLE001
+                debug_log(f"WARN: cannot apply host/port: {_exc}")
+            path = "/sse" if transport == "sse" else "/mcp"
+            debug_log(f"Listening on http://{args.host}:{args.port}{path}")
+            try:
+                mcp.run(transport=transport)
+            except TypeError:
+                debug_log("This mcp version has no run(transport=...), falling back to stdio")
+                mcp.run()
     except Exception as e:
         debug_log(f"Fatal Crash: {e}")
         traceback.print_exc(file=sys.stderr)

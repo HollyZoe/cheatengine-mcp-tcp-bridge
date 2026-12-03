@@ -2,7 +2,7 @@
 
 # Cheat Engine MCP Bridge — TCP 增强版
 
-[![Version](https://img.shields.io/badge/version-15.0.0-blue.svg)](#) [![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)](https://python.org) [![Transport](https://img.shields.io/badge/transport-原生%20TCP%20DLL-orange.svg)](#) [![Tools](https://img.shields.io/badge/工具-161%20已测试-brightgreen.svg)](#接口测试结果)
+[![Version](https://img.shields.io/badge/version-16.0.0-blue.svg)](#) [![Python](https://img.shields.io/badge/python-3.10%2B-green.svg)](https://python.org) [![Transport](https://img.shields.io/badge/transport-原生%20TCP%20DLL-orange.svg)](#) [![Tools](https://img.shields.io/badge/工具-161%20已测试-brightgreen.svg)](#接口测试结果)
 
 > 基于 [miscusi-peek/cheatengine-mcp-bridge](https://github.com/miscusi-peek/cheatengine-mcp-bridge) 的分支。用原生 C TCP 桥接替代命名管道，支持**远程 CE 控制**、**零 pywin32 依赖**和**多实例并行**。
 
@@ -218,6 +218,69 @@ netsh advfirewall firewall add rule name="CE MCP" dir=in action=allow protocol=T
 
 ---
 
+## HTTP 模式（v3.2.0-http 新增）
+
+同一个端口（默认 `17171`）**同时**提供两种协议，老客户端不用改：
+
+| 客户端 | 协议 | 用途 |
+|---|---|---|
+| 原生 TCP 帧 | 4 字节长度 + JSON | 原有行为，MCP 服务端默认走这条 |
+| HTTP/1.1 | `POST /` + JSON body | 新增：可被 cloudflared / 反向代理直接转发 |
+
+端点：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 探活，返回 `{"ok":true,"service":"ce_mcp_tcp","port":17171,"connected":0}` |
+| `POST` | `/` | body 为命令 JSON（`{"jsonrpc":"2.0","method":"...","params":{...},"id":1}`），返回执行结果 |
+| `OPTIONS` | `*` | CORS 预检，返回 `204` |
+
+CE 那台机器自测：
+
+```cmd
+curl.exe -sS http://127.0.0.1:17171/health
+```
+
+### 两种部署形态
+
+**A. CE 机只跑 DLL + 隧道（推荐，CE 机不需要 Python）**
+
+```cmd
+:: CE 机
+cloudflared-windows-amd64.exe tunnel --url http://127.0.0.1:17171 --http-host-header 127.0.0.1:17171
+
+:: 任意一台有 Python 的机器
+set CE_TRANSPORT=http
+set CE_URL=https://xxx.trycloudflare.com
+python mcp_cheatengine.py --transport streamable-http --port 18080
+```
+
+**B. CE 机跑 Python + MCP HTTP**
+
+```cmd
+python mcp_cheatengine.py --transport streamable-http --port 18080
+cloudflared-windows-amd64.exe tunnel --url http://127.0.0.1:18080 --http-host-header 127.0.0.1:18080
+```
+
+`--transport` 可选 `stdio`（默认，向后兼容）/ `streamable-http`（端点 `/mcp`）/ `sse`（端点 `/sse`），也支持 `MCP_TRANSPORT`、`MCP_HOST`、`MCP_PORT` 环境变量。
+
+### 实测
+
+```
+GET  /health       -> 200 {"ok":true,"service":"ce_mcp_tcp","port":17171,"connected":0}
+OPTIONS /          -> 204
+POST / (空 body)   -> 400 {"error":"empty body"}
+TCP 客户端挂起中   -> HTTP /health 仍返回 200（两条通道互不阻塞）
+MCP initialize     -> serverInfo: cheatengine；tools: 173
+```
+
+### 注意
+
+- Python 依赖要求 `mcp<2`：mcp 2.x 已把 `FastMCP` 改名为 `MCPServer`，本仓库仍是 1.x API。
+- HTTP 模式**没有鉴权**，隧道地址等价于把 CE 的读写能力开放出去，用完即关。
+
+---
+
 ## 环境变量
 
 | 变量 | 默认值 | 说明 |
@@ -226,12 +289,15 @@ netsh advfirewall firewall add rule name="CE MCP" dir=in action=allow protocol=T
 | `CE_PORT` | `17171` | TCP 端口（占用时自动递增） |
 | `CE_PORT_RANGE` | `10` | 从基础端口扫描的范围 |
 | `CE_MCP_TIMEOUT` | `90` | 每个工具超时（秒） |
-| `CE_TRANSPORT` | `tcp` | `tcp` 或 `pipe`（旧版） |
+| `CE_TRANSPORT` | `tcp` | `tcp` / `http`（新增）/ `pipe`（旧版） |
+| `CE_URL` | `http://CE_HOST:CE_PORT` | `CE_TRANSPORT=http` 时的目标地址，可填隧道域名 |
+| `MCP_TRANSPORT` | `stdio` | `stdio` / `streamable-http` / `sse` |
+| `MCP_HOST` / `MCP_PORT` | `127.0.0.1` / `18080` | HTTP 模式的监听地址 |
 | `CE_MCP_ALLOW_SHELL` | *(未设置)* | 设为 `1` 启用 `run_command`/`shell_execute` |
 
 ---
 
-## 可用工具（约 161 个）
+## 可用工具（约 173 个）
 
 | 类别 | 示例 |
 |------|------|

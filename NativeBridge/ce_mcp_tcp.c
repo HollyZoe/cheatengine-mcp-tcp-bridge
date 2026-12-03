@@ -339,6 +339,7 @@ typedef struct {
     DWORD  thread_id;
 
     CRITICAL_SECTION cs;
+    CRITICAL_SECTION exec_cs;   /* 串行化「一条命令的完整往返」，TCP 与 HTTP 两条路径共用 */
     char  *cmd_buf;
     int    cmd_len;
     volatile int cmd_ready;
@@ -425,6 +426,299 @@ static char* tcp_recv_frame(SOCKET s, int *out_len) {
     return buf;
 }
 
+/* ============================================================================
+ * HTTP MODE
+ * 同一个端口同时兼容两种客户端：
+ *   - 老的裸 TCP 帧协议（4 字节长度 + JSON），本地 MCP 服务端用
+ *   - HTTP/1.1（POST / 里放命令 JSON，GET /health 探活，OPTIONS 预检）
+ * 这样 cloudflared（只懂 HTTP）可以直接把这个端口挂到公网。
+ * ========================================================================== */
+
+static int http_send_all(SOCKET s, const char *data, int len) {
+    int sent = 0;
+    while (sent < len) {
+        int n = send(s, data + sent, len - sent, 0);
+        if (n <= 0) return 0;
+        sent += n;
+    }
+    return 1;
+}
+
+static const char* http_status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 204: return "No Content";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 504: return "Gateway Timeout";
+        default:  return "Error";
+    }
+}
+
+static int http_respond(SOCKET s, int code, const char *ctype, const char *body, int len) {
+    char hdr[512];
+    int n = snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: %s\r\n"
+        "Content-Length: %d\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Allow-Headers: *\r\n"
+        "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+        "Connection: close\r\n"
+        "\r\n",
+        code, http_status_text(code), ctype, len);
+    if (n < 0) return 0;
+    if (n >= (int)sizeof(hdr)) n = (int)sizeof(hdr) - 1;
+    if (!http_send_all(s, hdr, n)) return 0;
+    if (len > 0 && body) return http_send_all(s, body, len);
+    return 1;
+}
+
+/* 用 MSG_PEEK 看首字节判断是不是 HTTP 请求行；不是就走老的帧协议 */
+static int conn_is_http(SOCKET s) {
+    char buf[16] = {0};
+    fd_set rd;
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 500000;
+    FD_ZERO(&rd);
+    FD_SET(s, &rd);
+    if (select(0, &rd, NULL, NULL, &tv) <= 0) return 0;
+
+    int n = recv(s, buf, (int)sizeof(buf) - 1, MSG_PEEK);
+    if (n <= 0) return 0;
+    buf[n] = '\0';
+    return (strncmp(buf, "POST ", 5) == 0 ||
+            strncmp(buf, "GET ", 4) == 0 ||
+            strncmp(buf, "HEAD ", 5) == 0 ||
+            strncmp(buf, "OPTIONS ", 8) == 0 ||
+            strncmp(buf, "PUT ", 4) == 0);
+}
+
+/* 一直读到 \r\n\r\n，返回 header 起始缓冲（\0 结尾），长度写进 out_len */
+static char* http_read_head(SOCKET s, int *out_len) {
+    int cap = 16384, len = 0;
+    char *buf = (char*)malloc(cap);
+    if (!buf) return NULL;
+    buf[0] = '\0';
+
+    while (len < cap - 1) {
+        fd_set rd;
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 200000;
+        FD_ZERO(&rd);
+        FD_SET(s, &rd);
+        int sel = select(0, &rd, NULL, NULL, &tv);
+        if (sel < 0) { free(buf); return NULL; }
+        if (sel == 0) {
+            if (!g_bridge.running) { free(buf); return NULL; }
+            continue;
+        }
+        int n = recv(s, buf + len, cap - 1 - len, 0);
+        if (n <= 0) { free(buf); return NULL; }
+        len += n;
+        buf[len] = '\0';
+        if (strstr(buf, "\r\n\r\n")) break;
+    }
+    *out_len = len;
+    return buf;
+}
+
+static int http_content_length(const char *head, int head_len) {
+    const char *p = head;
+    const char *end = head + head_len;
+    while (p < end) {
+        if (_strnicmp(p, "Content-Length:", 15) == 0) {
+            return atoi(p + 15);
+        }
+        p++;
+    }
+    return 0;
+}
+
+/* 把一条命令交给 Lua 侧（mcp_tcp_poll）并等 mcp_tcp_respond 回来。
+ * 全程持有 exec_cs：TCP 帧路径和 HTTP 路径共用同一个「命令槽」，
+ * 必须串行，否则两条路径的响应会互相踩。 */
+static int bridge_execute(TcpBridge *br, char *cmd, int cmd_len, char **out, int *out_len) {
+    char method[128];
+    int ok = 0;
+
+    extract_json_method(cmd, method, sizeof(method));
+    dbg_log("[MCP-DLL] CMD: %s", method[0] ? method : "(unknown)");
+
+    *out = NULL;
+    *out_len = 0;
+
+    EnterCriticalSection(&br->exec_cs);
+
+    ResetEvent(br->resp_event);
+    EnterCriticalSection(&br->cs);
+    if (br->cmd_buf) free(br->cmd_buf);
+    br->cmd_buf = cmd;
+    br->cmd_len = cmd_len;
+    br->resp_ready = 0;
+    br->cmd_ready = 1;
+    LeaveCriticalSection(&br->cs);
+
+    DWORD wait = WaitForSingleObject(br->resp_event, 120000);
+    if (wait == WAIT_OBJECT_0 && br->resp_ready) {
+        EnterCriticalSection(&br->cs);
+        if (br->resp_buf && br->resp_len > 0) {
+            *out = br->resp_buf;      /* 所有权交给调用方 */
+            *out_len = br->resp_len;
+            br->resp_buf = NULL;
+            br->resp_len = 0;
+            ok = 1;
+        }
+        br->resp_ready = 0;
+        LeaveCriticalSection(&br->cs);
+    }
+
+    LeaveCriticalSection(&br->exec_cs);
+
+    if (!ok) {
+        dbg_log("[MCP-DLL] RSP: %s -> TIMEOUT", method[0] ? method : "(unknown)");
+        return 0;
+    }
+    dbg_log("[MCP-DLL] RSP: %s -> OK (%d bytes)", method[0] ? method : "(unknown)", *out_len);
+    return 1;
+}
+
+static void http_handle_connection(TcpBridge *br, SOCKET cs) {
+    int head_len = 0;
+    char *head = http_read_head(cs, &head_len);
+    if (!head) { closesocket(cs); return; }
+
+    char method[16] = {0};
+    if (sscanf(head, "%15s", method) != 1) { free(head); closesocket(cs); return; }
+
+    int clen = http_content_length(head, head_len);
+    const char *sep = strstr(head, "\r\n\r\n");
+    int body_off = sep ? (int)(sep - head) + 4 : head_len;
+    int have = head_len - body_off;
+    if (have < 0) have = 0;
+
+    dbg_log("[MCP-DLL] HTTP %s (content-length=%d)", method, clen);
+
+    if (_stricmp(method, "OPTIONS") == 0) {
+        http_respond(cs, 204, "text/plain", "", 0);
+        free(head);
+        closesocket(cs);
+        return;
+    }
+
+    if (_stricmp(method, "GET") == 0 || _stricmp(method, "HEAD") == 0) {
+        char st[256];
+        int n = snprintf(st, sizeof(st),
+            "{\"ok\":true,\"service\":\"ce_mcp_tcp\",\"port\":%d,\"connected\":%d}",
+            br->listen_port, br->connected ? 1 : 0);
+        http_respond(cs, 200, "application/json", st, n);
+        free(head);
+        closesocket(cs);
+        return;
+    }
+
+    if (clen <= 0) {
+        const char *err = "{\"error\":\"empty body\"}";
+        http_respond(cs, 400, "application/json", err, (int)strlen(err));
+        free(head);
+        closesocket(cs);
+        return;
+    }
+    if (clen > MAX_CMD_SIZE) {
+        const char *err = "{\"error\":\"body too large\"}";
+        http_respond(cs, 400, "application/json", err, (int)strlen(err));
+        free(head);
+        closesocket(cs);
+        return;
+    }
+
+    char *body = (char*)malloc(clen + 1);
+    if (!body) {
+        free(head);
+        closesocket(cs);
+        return;
+    }
+    int copied = (have < clen) ? have : clen;
+    if (copied > 0) memcpy(body, head + body_off, copied);
+    if (copied < clen) {
+        if (tcp_recv_exact(cs, body + copied, clen - copied, 120000) != clen - copied) {
+            free(body);
+            free(head);
+            closesocket(cs);
+            return;
+        }
+    }
+    body[clen] = '\0';
+    free(head);
+
+    char *resp = NULL;
+    int resp_len = 0;
+    if (bridge_execute(br, body, clen, &resp, &resp_len)) {
+        http_respond(cs, 200, "application/json", resp, resp_len);
+        free(resp);
+    } else {
+        const char *err = "{\"error\":\"timeout waiting for command handler\"}";
+        http_respond(cs, 504, "application/json", err, (int)strlen(err));
+    }
+
+    closesocket(cs);
+    dbg_log("[MCP-DLL] HTTP client disconnected");
+}
+
+/* HTTP 连接走独立线程：一条慢命令不会堵住 accept 循环，
+ * 也保证「TCP 与 HTTP 同时可用」——老的帧客户端和 HTTP 客户端互不影响。 */
+typedef struct {
+    TcpBridge *br;
+    SOCKET sock;
+} HttpConn;
+
+static DWORD WINAPI http_conn_thread(LPVOID param) {
+    HttpConn *hc = (HttpConn*)param;
+    if (hc) {
+        http_handle_connection(hc->br, hc->sock);
+        free(hc);
+    }
+    return 0;
+}
+
+/* 老的裸 TCP 帧连接同样放到独立线程，避免一条挂住的命令堵死 accept */
+static DWORD WINAPI legacy_conn_thread(LPVOID param) {
+    HttpConn *hc = (HttpConn*)param;
+    if (!hc) return 0;
+
+    TcpBridge *br = hc->br;
+    SOCKET cs = hc->sock;
+    free(hc);
+
+    br->client_sock = cs;
+    br->connected = 1;
+    dbg_log("[MCP-DLL] TCP client connected");
+
+    while (br->running && br->connected) {
+        int cmd_len = 0;
+        char *cmd = tcp_recv_frame(cs, &cmd_len);
+        if (!cmd) { br->connected = 0; break; }
+
+        char *resp = NULL;
+        int resp_len = 0;
+        if (!bridge_execute(br, cmd, cmd_len, &resp, &resp_len)) {
+            const char *err = "{\"error\":\"timeout waiting for command handler\"}";
+            tcp_send_frame(cs, err, (int)strlen(err));
+            continue;
+        }
+        tcp_send_frame(cs, resp, resp_len);
+        free(resp);
+    }
+
+    dbg_log("[MCP-DLL] TCP client disconnected");
+    closesocket(cs);
+    br->client_sock = INVALID_SOCKET;
+    br->connected = 0;
+    return 0;
+}
+
 static DWORD WINAPI tcp_server_thread(LPVOID param) {
     TcpBridge *br = (TcpBridge*)param;
     dbg_log("[MCP-DLL] TCP server thread started");
@@ -491,54 +785,27 @@ static DWORD WINAPI tcp_server_thread(LPVOID param) {
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, (char*)&one, sizeof(one));
         setsockopt(cs, SOL_SOCKET, SO_KEEPALIVE, (char*)&one, sizeof(one));
 
-        br->client_sock = cs;
-        br->connected = 1;
         dbg_log("[MCP-DLL] Client connected");
 
-        while (br->running && br->connected) {
-            int cmd_len = 0;
-            char *cmd = tcp_recv_frame(cs, &cmd_len);
-            if (!cmd) { br->connected = 0; break; }
-
-            {
-                char method[128];
-                extract_json_method(cmd, method, sizeof(method));
-                dbg_log("[MCP-DLL] CMD: %s", method[0] ? method : "(unknown)");
-
-                ResetEvent(br->resp_event);
-                EnterCriticalSection(&br->cs);
-                if (br->cmd_buf) free(br->cmd_buf);
-                br->cmd_buf = cmd;
-                br->cmd_len = cmd_len;
-                br->resp_ready = 0;
-                br->cmd_ready = 1;
-                LeaveCriticalSection(&br->cs);
-
-                DWORD wait = WaitForSingleObject(br->resp_event, 120000);
-                if (wait != WAIT_OBJECT_0 || !br->resp_ready) {
-                    dbg_log("[MCP-DLL] RSP: %s -> TIMEOUT", method[0] ? method : "(unknown)");
-                    const char *err = "{\"error\":\"timeout waiting for command handler\"}";
-                    tcp_send_frame(cs, err, (int)strlen(err));
+        /* TCP 与 HTTP 都放到独立线程：accept 循环永不被单条命令堵住 */
+        {
+            HttpConn *hc = (HttpConn*)malloc(sizeof(HttpConn));
+            if (hc) {
+                hc->br = br;
+                hc->sock = cs;
+                BOOL is_http = conn_is_http(cs) ? TRUE : FALSE;
+                HANDLE th = CreateThread(NULL, 0,
+                                         is_http ? http_conn_thread : legacy_conn_thread,
+                                         hc, 0, NULL);
+                if (th) {
+                    CloseHandle(th);
                     continue;
                 }
-
-                EnterCriticalSection(&br->cs);
-                if (br->resp_buf && br->resp_len > 0) {
-                    dbg_log("[MCP-DLL] RSP: %s -> OK (%d bytes)", method[0] ? method : "(unknown)", br->resp_len);
-                    tcp_send_frame(cs, br->resp_buf, br->resp_len);
-                    free(br->resp_buf);
-                    br->resp_buf = NULL;
-                    br->resp_len = 0;
-                }
-                br->resp_ready = 0;
-                LeaveCriticalSection(&br->cs);
+                free(hc);
             }
+            closesocket(cs);
+            continue;
         }
-
-        dbg_log("[MCP-DLL] Client disconnected");
-        closesocket(cs);
-        br->client_sock = INVALID_SOCKET;
-        br->connected = 0;
     }
 
     if (br->listen_sock != INVALID_SOCKET) {
@@ -559,6 +826,7 @@ static int start_tcp_server(int base_port, const char *bind_addr) {
 
     memset(&g_bridge, 0, sizeof(g_bridge));
     InitializeCriticalSection(&g_bridge.cs);
+    InitializeCriticalSection(&g_bridge.exec_cs);
     g_bridge.resp_event = CreateEventA(NULL, TRUE, FALSE, NULL);
     g_bridge.listen_sock = INVALID_SOCKET;
     g_bridge.client_sock = INVALID_SOCKET;
@@ -749,7 +1017,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID reserved) {
     if (reason == DLL_PROCESS_ATTACH) {
         g_self_module = hModule;
         dbg_init();
-        dbg_log("[MCP-DLL] ce_mcp_tcp.dll loaded (v3.1.0)");
+        dbg_log("[MCP-DLL] ce_mcp_tcp.dll loaded (v3.2.0-http)");
     }
     if (reason == DLL_PROCESS_DETACH) {
         dbg_log("[MCP-DLL] DLL unloading...");

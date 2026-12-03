@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# local test harness build outputs
+NativeBridge/*.exe
+NativeBridge/*.exp
+NativeBridge/*.lib
+NativeBridge/bin/**/*.obj
+
